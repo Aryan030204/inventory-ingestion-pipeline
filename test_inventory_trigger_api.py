@@ -23,9 +23,11 @@ def _make_brand(**overrides):
     return pipeline.BrandContext(**values)
 
 
-def _execute_sold_units_query(product_ids, report_end_date, calculate_30d, orders, returns):
+def _execute_sold_units_query(
+    product_ids, report_end_date, calculate_30d, orders, returns, window_days=7
+):
     sql, params = pipeline._build_sold_units_query(
-        product_ids, report_end_date, calculate_30d
+        product_ids, report_end_date, calculate_30d, window_days
     )
 
     conn = sqlite3.connect(":memory:")
@@ -395,8 +397,9 @@ class TopProductSalesTests(unittest.TestCase):
             self.assertTrue(pipeline._wait_for_startup_slot(stop, pipeline.CACHE_STARTUP_OFFSET_S))
         wait.assert_called_once_with(210)
         offsets = {pipeline.INGESTION_STARTUP_OFFSET_S, pipeline.CACHE_STARTUP_OFFSET_S,
-                   pipeline.TOP_PRODUCT_SALES_STARTUP_OFFSET_S}
-        self.assertEqual(len(offsets), 3, "the three startup cycles must not share a slot")
+                   pipeline.TOP_PRODUCT_SALES_STARTUP_OFFSET_S,
+                   pipeline.DAILY_SUMMARY_STARTUP_OFFSET_S}
+        self.assertEqual(len(offsets), 4, "the startup cycles must not share a slot")
 
     def test_workers_do_not_run_a_cycle_when_stopped_during_the_startup_wait(self):
         import threading
@@ -1007,6 +1010,144 @@ class CacheWorkerTests(unittest.TestCase):
             with mock.patch.object(pipeline, "run_cache_cycle") as run_mock:
                 pipeline.cache_worker(stop_event)
         run_mock.assert_called_once_with(redis_client)
+
+
+class _FakeSummaryCursor:
+    """Answers the daily-summary queries from canned data and records the upsert."""
+
+    def __init__(self, stock, units_7d, units_1d, existing=False):
+        self.stock = stock
+        self.units = {7: units_7d, 1: units_1d}
+        self.existing = existing
+        self.upserted = []
+        self._result = []
+
+    def execute(self, sql, params=None):
+        if "FROM top_products_inventory" in sql:
+            self._result = [
+                {"product_id": p, "variant_id": v, "inventory_available": qty}
+                for (p, v), qty in self.stock.items()
+            ]
+        elif "window_orders" in sql:
+            start, end = date.fromisoformat(params[0]), date.fromisoformat(params[1])
+            self._result = [
+                {"product_id": p, "variant_id": v, "sold_units_7d": units}
+                for (p, v), units in self.units[(end - start).days + 1].items()
+            ]
+        elif "SELECT 1 FROM daily_inventory_summary" in sql:
+            self._result = [{"1": 1}] if self.existing else []
+        else:
+            self._result = []
+
+    def executemany(self, sql, rows):
+        self.upserted.extend(rows)
+
+    def fetchall(self):
+        return self._result
+
+
+def _patch_summary_db(cursor, connection):
+    context = mock.MagicMock()
+    context.__enter__.return_value = (_make_brand(), cursor, connection)
+    return mock.patch.object(pipeline, "get_db_cursor", return_value=context)
+
+
+class DailySummaryTests(unittest.TestCase):
+    def test_one_day_window_uses_only_that_day(self):
+        _sql, params = pipeline._build_sold_units_query([11], date(2026, 8, 11), False, 1)
+        self.assertEqual(params, ("2026-08-11", "2026-08-11", 11, "2026-08-11", "2026-08-11"))
+
+    def test_one_day_window_nets_only_same_day_reversals(self):
+        rows = _execute_sold_units_query(
+            [1],
+            date(2026, 8, 11),
+            False,
+            orders=[
+                ("a", 1, 10, "2026-08-11", 5),
+                ("b", 1, 10, "2026-08-11", 2),
+                ("c", 1, 10, "2026-08-10", 9),
+            ],
+            returns=[
+                ("b", "2026-08-11", "CANCEL", 1.0),
+                ("a", "2026-08-12", "REFUND", 1.0),
+            ],
+            window_days=1,
+        )
+        self.assertEqual(rows[(1, 10)]["sold_units_7d"], 5)
+
+    def test_brand_run_writes_one_row_per_variant(self):
+        cursor = _FakeSummaryCursor(
+            stock={(1, 10): 20, (1, 11): 5}, units_7d={(1, 10): 14}, units_1d={(1, 10): 3}
+        )
+        connection = mock.Mock()
+        with _patch_summary_db(cursor, connection):
+            written = pipeline.run_daily_summary_for_brand(_make_brand(), date(2026, 8, 11))
+
+        self.assertEqual(written, 2)
+        self.assertEqual(
+            [row[:6] for row in cursor.upserted],
+            [
+                ("2026-08-11", 1, 10, 3, "2.00", "10.00"),
+                ("2026-08-11", 1, 11, 0, "0.00", "0.00"),
+            ],
+        )
+        ist_now = datetime.now(pipeline.IST).replace(tzinfo=None)
+        self.assertLess(abs((ist_now - cursor.upserted[0][6]).total_seconds()), 60)
+        connection.commit.assert_called_once()
+
+    def test_skip_existing_leaves_stored_day_untouched(self):
+        cursor = _FakeSummaryCursor({(1, 10): 20}, {}, {}, existing=True)
+        with _patch_summary_db(cursor, mock.Mock()):
+            written = pipeline.run_daily_summary_for_brand(
+                _make_brand(), date(2026, 8, 11), skip_existing=True
+            )
+        self.assertEqual(written, 0)
+        self.assertEqual(cursor.upserted, [])
+
+    def test_cycle_continues_when_one_brand_fails(self):
+        brands = [_make_brand(brand_id=1), _make_brand(brand_id=2)]
+        with mock.patch.object(pipeline, "get_active_brands", return_value=brands), \
+             mock.patch.object(
+                 pipeline, "run_daily_summary_for_brand", side_effect=[RuntimeError("db"), 4]
+             ) as run:
+            failed = pipeline.run_daily_summary_cycle(date(2026, 8, 11))
+        self.assertEqual(failed, [1])
+        self.assertEqual(run.call_count, 2)
+
+    def test_next_run_is_0040_ist(self):
+        before = datetime(2026, 8, 12, 0, 10, tzinfo=pipeline.IST)
+        after = datetime(2026, 8, 12, 0, 41, tzinfo=pipeline.IST)
+        self.assertEqual(
+            pipeline.get_next_daily_summary_run_at(before).isoformat(),
+            "2026-08-12T00:40:00+05:30",
+        )
+        self.assertEqual(
+            pipeline.get_next_daily_summary_run_at(after).isoformat(),
+            "2026-08-13T00:40:00+05:30",
+        )
+
+    def _run_window_at(self, now_ist):
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_ist
+
+        with mock.patch.object(pipeline, "datetime", FixedDatetime), \
+             mock.patch.object(pipeline, "run_daily_summary_cycle", return_value=[]) as cycle:
+            pipeline._run_daily_summary_window(mock.Mock(), skip_existing=True)
+        return cycle
+
+    def test_window_summarises_previous_ist_day(self):
+        # 00:45 IST on the 12th is still the 11th in UTC.
+        cycle = self._run_window_at(datetime(2026, 8, 12, 0, 45, tzinfo=pipeline.IST))
+        cycle.assert_called_once_with(date(2026, 8, 11), None, True)
+
+    def test_no_catch_up_outside_window(self):
+        for hour, minute in ((0, 10), (6, 0), (15, 0)):
+            cycle = self._run_window_at(
+                datetime(2026, 8, 12, hour, minute, tzinfo=pipeline.IST)
+            )
+            cycle.assert_not_called()
 
 
 class _SqliteOosCursor:

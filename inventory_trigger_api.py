@@ -9,7 +9,7 @@ import time
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time as dt_time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -82,6 +82,15 @@ INVENTORY_STARTUP_DELAY_S = max(0, int(os.environ.get("INVENTORY_STARTUP_DELAY_S
 INGESTION_STARTUP_OFFSET_S = 0
 CACHE_STARTUP_OFFSET_S = 60
 TOP_PRODUCT_SALES_STARTUP_OFFSET_S = 120
+DAILY_SUMMARY_STARTUP_OFFSET_S = 180
+
+# daily_inventory_summary: written once a night for the previous IST day. Runs are only allowed inside
+# this window, because the stock level saved is whatever is current when the job runs.
+IST = ZoneInfo("Asia/Kolkata")
+DAILY_SUMMARY_RUN_AT = dt_time(0, 40)
+DAILY_SUMMARY_CUTOFF = dt_time(6, 0)
+DAILY_SUMMARY_RETRY_S = 30 * 60
+DAILY_SUMMARY_CHUNK_SIZE = 500
 
 
 def _wait_for_startup_slot(stop_event: threading.Event, offset_s: int = 0) -> bool:
@@ -1172,11 +1181,13 @@ def _variant_sales_key(product_id: Any, variant_id: Any) -> Optional[Tuple[int, 
 
 
 def _build_sold_units_query(
-    product_ids: Sequence[int], report_end_date, calculate_30d: bool
+    product_ids: Sequence[int], report_end_date, calculate_30d: bool, window_days: int = 7
 ) -> Tuple[str, Tuple[Any, ...]]:
+    """window_days sizes the short window (the *_7d columns) when calculate_30d is False."""
     placeholders = ", ".join(["%s"] * len(product_ids))
     end_date_str = report_end_date.isoformat()
-    start_7d = (report_end_date - timedelta(days=6)).isoformat()
+    short_window_days = 7 if calculate_30d else window_days
+    start_7d = (report_end_date - timedelta(days=short_window_days - 1)).isoformat()
 
     if not calculate_30d:
         sql = f"""
@@ -1897,6 +1908,191 @@ def run_ingestion_cycle(redis_client: redis.Redis, reason: str) -> Dict[str, int
     }
 
 
+def _ensure_daily_inventory_summary(cursor) -> None:
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS daily_inventory_summary (
+            date DATE NOT NULL,
+            product_id BIGINT NOT NULL,
+            variant_id BIGINT NOT NULL,
+            units_sold INT NOT NULL DEFAULT 0,
+            drr_7d DECIMAL(12,2) NOT NULL DEFAULT 0,
+            doh_7d DECIMAL(12,2) NOT NULL DEFAULT 0,
+            updated_at DATETIME NOT NULL,
+            PRIMARY KEY (date, product_id, variant_id),
+            KEY idx_variant_date (product_id, variant_id, date)
+        )
+        """
+    )
+
+
+def _fetch_window_units(
+    cursor, product_ids: Sequence[int], end_date, window_days: int
+) -> Dict[Tuple[int, int], int]:
+    units: Dict[Tuple[int, int], int] = {}
+    for start in range(0, len(product_ids), DAILY_SUMMARY_CHUNK_SIZE):
+        chunk = product_ids[start : start + DAILY_SUMMARY_CHUNK_SIZE]
+        sql, params = _build_sold_units_query(chunk, end_date, False, window_days)
+        cursor.execute(sql, params)
+        for row in cursor.fetchall():
+            variant_key = _variant_sales_key(row.get("product_id"), row.get("variant_id"))
+            if variant_key is not None:
+                units[variant_key] = int(row.get("sold_units_7d") or 0)
+    return units
+
+
+def run_daily_summary_for_brand(
+    brand: BrandContext, report_date, skip_existing: bool = False
+) -> int:
+    """Writes one daily_inventory_summary row per variant in top_products_inventory.
+
+    units_sold and drr_7d use the same netting rule as the live DRR; doh_7d uses the stock
+    level current at run time. updated_at is IST wall-clock time.
+    """
+    with get_db_cursor(brand.brand_id) as (_, cursor, connection):
+        _ensure_daily_inventory_summary(cursor)
+
+        if skip_existing:
+            cursor.execute(
+                "SELECT 1 FROM daily_inventory_summary WHERE date = %s LIMIT 1",
+                (report_date.isoformat(),),
+            )
+            if cursor.fetchall():
+                logger.info(
+                    "%s Daily summary for %s already stored. Skipping.",
+                    log_prefix(brand),
+                    report_date,
+                )
+                return 0
+
+        cursor.execute(
+            "SELECT product_id, variant_id, inventory_available FROM top_products_inventory"
+        )
+        stock_by_variant: Dict[Tuple[int, int], int] = {}
+        for row in cursor.fetchall():
+            variant_key = _variant_sales_key(row.get("product_id"), row.get("variant_id"))
+            if variant_key is not None:
+                stock_by_variant[variant_key] = int(row.get("inventory_available") or 0)
+
+        if not stock_by_variant:
+            logger.info("%s Daily summary found no variants.", log_prefix(brand))
+            return 0
+
+        product_ids = sorted({product_id for product_id, _variant_id in stock_by_variant})
+        units_7d = _fetch_window_units(cursor, product_ids, report_date, 7)
+        units_1d = _fetch_window_units(cursor, product_ids, report_date, 1)
+
+        updated_at = datetime.now(IST).replace(tzinfo=None, microsecond=0)
+        rows = []
+        for variant_key, inventory_available in sorted(stock_by_variant.items()):
+            drr_7d = compute_drr(units_7d.get(variant_key, 0), 7)
+            rows.append(
+                (
+                    report_date.isoformat(),
+                    variant_key[0],
+                    variant_key[1],
+                    units_1d.get(variant_key, 0),
+                    str(drr_7d),
+                    str(compute_doh(inventory_available, drr_7d)),
+                    updated_at,
+                )
+            )
+
+        cursor.executemany(
+            """
+            INSERT INTO daily_inventory_summary (
+                date, product_id, variant_id, units_sold, drr_7d, doh_7d, updated_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                units_sold = VALUES(units_sold),
+                drr_7d = VALUES(drr_7d),
+                doh_7d = VALUES(doh_7d),
+                updated_at = VALUES(updated_at)
+            """,
+            rows,
+        )
+        connection.commit()
+
+    logger.info(
+        "%s Daily summary stored %s rows for %s.", log_prefix(brand), len(rows), report_date
+    )
+    return len(rows)
+
+
+def run_daily_summary_cycle(
+    report_date,
+    brand_ids: Optional[Sequence[int]] = None,
+    skip_existing: bool = False,
+) -> List[int]:
+    """Runs the daily summary per brand and returns the ids of the brands that failed."""
+    failed: List[int] = []
+    for brand in get_active_brands():
+        if brand_ids is not None and brand.brand_id not in brand_ids:
+            continue
+        try:
+            run_daily_summary_for_brand(brand, report_date, skip_existing=skip_existing)
+        except Exception as exc:
+            failed.append(brand.brand_id)
+            logger.exception("%s Daily summary failed: %s", log_prefix(brand), exc)
+    return failed
+
+
+def _in_daily_summary_window(now_ist: datetime) -> bool:
+    return DAILY_SUMMARY_RUN_AT <= now_ist.time() < DAILY_SUMMARY_CUTOFF
+
+
+def get_next_daily_summary_run_at(now_ist: datetime) -> datetime:
+    run_today = datetime.combine(now_ist.date(), DAILY_SUMMARY_RUN_AT, tzinfo=IST)
+    return run_today if now_ist < run_today else run_today + timedelta(days=1)
+
+
+def _run_daily_summary_window(stop_event: threading.Event, skip_existing: bool) -> None:
+    """Summarises yesterday (IST), retrying failed brands until the cutoff."""
+    started_at = datetime.now(IST)
+    if not _in_daily_summary_window(started_at):
+        return
+
+    report_date = started_at.date() - timedelta(days=1)
+    pending: Optional[List[int]] = None  # None means every active brand
+    while True:
+        try:
+            pending = run_daily_summary_cycle(report_date, pending, skip_existing)
+        except Exception as exc:
+            logger.exception("%s dailySummaryWorker failed: %s", log_prefix(), exc)
+        else:
+            if not pending:
+                return
+
+        if stop_event.wait(DAILY_SUMMARY_RETRY_S):
+            return
+        now = datetime.now(IST)
+        if now.date() != started_at.date() or not _in_daily_summary_window(now):
+            logger.error(
+                "%s Daily summary for %s gave up. failed_brand_ids=%s",
+                log_prefix(),
+                report_date,
+                "all" if pending is None else pending,
+            )
+            return
+
+
+def daily_summary_worker(stop_event: threading.Event) -> None:
+    logger.info("%s dailySummaryWorker started. schedule=00:40 Asia/Kolkata", log_prefix())
+    if _wait_for_startup_slot(stop_event, DAILY_SUMMARY_STARTUP_OFFSET_S):
+        return
+
+    # Catch-up after a restart inside the window; brands already stored are left untouched.
+    _run_daily_summary_window(stop_event, skip_existing=True)
+
+    while not stop_event.is_set():
+        now = datetime.now(IST)
+        sleep_for = max(1, int((get_next_daily_summary_run_at(now) - now).total_seconds()) + 1)
+        if stop_event.wait(sleep_for):
+            break
+        _run_daily_summary_window(stop_event, skip_existing=False)
+
+
 def calculation_worker(stop_event: threading.Event) -> None:
     redis_client = get_redis_client()
     logger.info(
@@ -2146,7 +2342,7 @@ _background_workers_started = False
 
 
 def start_background_workers() -> None:
-    """Starts the calculation/ingestion/cache/top-product-sales worker threads.
+    """Starts the calculation/ingestion/cache/top-product-sales/daily-summary worker threads.
 
     Idempotent: safe to call multiple times (e.g. once per gunicorn worker
     process via post_fork) without starting duplicate threads within the
@@ -2168,6 +2364,7 @@ def start_background_workers() -> None:
         threading.Thread(target=calculation_worker, args=(stop_event,), daemon=True),
         threading.Thread(target=top_product_sales_worker, args=(stop_event,), daemon=True),
         threading.Thread(target=cache_worker, args=(stop_event,), daemon=True),
+        threading.Thread(target=daily_summary_worker, args=(stop_event,), daemon=True),
     ]
 
     # Calculation worker always runs. SELF_RUN controls only ingestion scheduling.
