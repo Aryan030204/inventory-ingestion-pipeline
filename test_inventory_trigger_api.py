@@ -1,7 +1,9 @@
+import importlib.util
 import sqlite3
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from unittest import mock
 
 import inventory_trigger_api as pipeline
@@ -1148,6 +1150,210 @@ class DailySummaryTests(unittest.TestCase):
                 datetime(2026, 8, 12, hour, minute, tzinfo=pipeline.IST)
             )
             cycle.assert_not_called()
+
+
+def _load_backfill_module():
+    path = Path(__file__).parent / "backfill scripts" / "backfill_daily_inventory_summary.py"
+    spec = importlib.util.spec_from_file_location("backfill_daily_inventory_summary", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+backfill = _load_backfill_module()
+
+
+def _report_row(day, units, ending, product_id="1", variant_id="10"):
+    return {
+        "day": day,
+        "product_id": product_id,
+        "product_variant_id": variant_id,
+        "inventory_units_sold": units,
+        "ending_inventory_units": ending,
+    }
+
+
+class BackfillTests(unittest.TestCase):
+    def test_date_range_is_inclusive_and_capped_at_yesterday(self):
+        env = {"BACKFILL_START_IST": "2026-08-01T00:00:00", "BACKFILL_END_IST": "2026-09-30"}
+        self.assertEqual(
+            backfill.parse_date_range(env, date(2026, 8, 12)),
+            (date(2026, 8, 1), date(2026, 8, 11)),
+        )
+
+    def test_bad_date_ranges_are_rejected(self):
+        for env in (
+            {},
+            {"BACKFILL_START_IST": "x", "BACKFILL_END_IST": "2026-08-01"},
+            {"BACKFILL_START_IST": "2026-08-02", "BACKFILL_END_IST": "2026-08-01"},
+            {"BACKFILL_START_IST": "2026-08-12", "BACKFILL_END_IST": "2026-08-13"},
+        ):
+            with self.assertRaises(ValueError):
+                backfill.parse_date_range(env, date(2026, 8, 12))
+
+    def test_brand_indices_are_brand_ids(self):
+        brands = [_make_brand(brand_id=3), _make_brand(brand_id=4)]
+        with mock.patch.object(pipeline, "get_active_brands", return_value=brands):
+            ids = backfill.parse_brand_ids({"BACKFILL_BRAND_INDICES": " 4 "})
+            self.assertEqual([b.brand_id for b in backfill.select_brands(ids)], [4])
+            self.assertEqual(len(backfill.select_brands(set())), 2)
+            with self.assertRaises(ValueError):
+                backfill.select_brands({9})
+        with self.assertRaises(ValueError):
+            backfill.parse_brand_ids({"BACKFILL_BRAND_INDICES": "3,x"})
+
+    def test_history_pages_until_a_short_page_and_keeps_missing_stock(self):
+        pages = [
+            [_report_row("2026-08-01", "2", None), _report_row("2026-08-02", "1", "0")],
+            [_report_row("2026-08-03", "4", "7")],
+        ]
+        with mock.patch.object(backfill, "PAGE_SIZE", 2), \
+             mock.patch.object(
+                 backfill.SHOPIFY, "fetch_shopifyql_table_data", side_effect=pages
+             ) as fetch:
+            history = backfill.fetch_inventory_history(
+                _make_brand(), date(2026, 8, 1), date(2026, 8, 3)
+            )
+        self.assertIn("OFFSET 2", fetch.call_args_list[1].args[1])
+        self.assertEqual(
+            history[(1, 10)],
+            {
+                date(2026, 8, 1): (2, None),
+                date(2026, 8, 2): (1, 0),
+                date(2026, 8, 3): (4, 7),
+            },
+        )
+
+    def test_report_with_unexpected_columns_fails(self):
+        with mock.patch.object(
+            backfill.SHOPIFY, "fetch_shopifyql_table_data", return_value=[{"day": "2026-08-01"}]
+        ):
+            with self.assertRaises(ValueError):
+                backfill.fetch_inventory_history(
+                    _make_brand(), date(2026, 8, 1), date(2026, 8, 1)
+                )
+
+    def test_raw_formatter_does_not_turn_empty_stock_into_zero(self):
+        table = {
+            "columns": [{"name": "ending_inventory_units", "dataType": "INTEGER"}],
+            "rows": [{"ending_inventory_units": None}],
+        }
+        self.assertIsNone(
+            backfill.SHOPIFY.format_shopifyql_table(table)[0]["ending_inventory_units"]
+        )
+
+    def test_rows_use_trailing_seven_days_for_drr_and_that_days_stock_for_doh(self):
+        history = {
+            (1, 10): {
+                date(2026, 8, 1): (70, 100),  # outside the window of the 8th
+                date(2026, 8, 2): (7, 50),
+                date(2026, 8, 8): (7, 20),
+                date(2026, 8, 9): (0, None),
+            }
+        }
+        rows = backfill.build_summary_rows(
+            history, {(1, 10), (1, 11)}, date(2026, 8, 8), date(2026, 8, 9), datetime(2026, 8, 10)
+        )
+        self.assertEqual(
+            [row[:6] for row in rows],
+            [
+                ("2026-08-08", 1, 10, 7, "2.00", "10.00"),
+                ("2026-08-09", 1, 10, 0, "1.00", None),
+            ],
+        )
+
+    def test_insert_keeps_existing_rows(self):
+        cursor, connection = mock.Mock(), mock.Mock()
+        with _patch_summary_db(cursor, connection):
+            backfill.insert_missing_rows(_make_brand(), [("row",)])
+        self.assertIn("ON DUPLICATE KEY UPDATE date = date", cursor.executemany.call_args.args[0])
+        connection.commit.assert_called_once()
+
+    def test_backfill_carries_the_drr_window_across_chunks(self):
+        def fetch(_brand, since, until):
+            days = (until - since).days + 1
+            return {(1, 10): {since + timedelta(days=i): (1, 5) for i in range(days)}}
+
+        with mock.patch.object(backfill, "load_variants", return_value={(1, 10)}), \
+             mock.patch.object(backfill, "fetch_inventory_history", side_effect=fetch), \
+             mock.patch.object(backfill, "insert_missing_rows") as insert:
+            total = backfill.backfill_brand(_make_brand(), date(2026, 8, 10), date(2026, 8, 25))
+
+        rows = [row for call in insert.call_args_list for row in call.args[1]]
+        self.assertEqual(total, 16)
+        self.assertEqual(len(rows), 16)
+        self.assertEqual({row[4] for row in rows}, {"1.00"})
+
+    def test_dry_run_writes_nothing(self):
+        cursor = _FakeSummaryCursor({(1, 10): 20}, {}, {})
+        cursor.execute = mock.Mock(wraps=cursor.execute)
+        with _patch_summary_db(cursor, mock.Mock()), \
+             mock.patch.object(backfill, "fetch_inventory_history", return_value={}), \
+             mock.patch.object(backfill, "insert_missing_rows") as insert:
+            backfill.backfill_brand(
+                _make_brand(), date(2026, 8, 1), date(2026, 8, 2), dry_run=True
+            )
+        insert.assert_not_called()
+        statements = [call.args[0].strip() for call in cursor.execute.call_args_list]
+        self.assertTrue(all(sql.startswith("SELECT") for sql in statements))
+
+    def test_not_null_doh_column_is_migrated(self):
+        for nullable, expected_alter in (("NO", True), ("YES", False)):
+            cursor = mock.Mock()
+            cursor.fetchall.return_value = [{"Field": "doh_7d", "Null": nullable}]
+            pipeline._ensure_daily_inventory_summary(cursor)
+            statements = " ".join(call.args[0] for call in cursor.execute.call_args_list)
+            self.assertEqual("ALTER TABLE" in statements, expected_alter)
+
+    def test_repeated_http_errors_raise_instead_of_returning_no_rows(self):
+        session = mock.Mock()
+        session.post.return_value = mock.Mock(status_code=503, text="unavailable")
+        with mock.patch.object(backfill.SHOPIFY, "make_shopifyql_session", return_value=session), \
+             mock.patch("top_product_sales_worker.time.sleep"):
+            with self.assertRaises(ValueError):
+                backfill.SHOPIFY.fetch_shopifyql_table_data(_make_brand(), "FROM inventory")
+        self.assertEqual(session.post.call_count, 3)
+
+
+class StartupBackfillTests(unittest.TestCase):
+    def _start(self, backfill_mode):
+        with mock.patch.object(pipeline, "BACKFILL_MODE", backfill_mode), \
+             mock.patch.object(pipeline, "_background_workers_started", False), \
+             mock.patch.object(pipeline, "validate_environment"), \
+             mock.patch.object(pipeline, "load_brand_context_cache"), \
+             mock.patch.object(pipeline.threading, "Thread") as thread:
+            pipeline.start_background_workers()
+            pipeline.start_background_workers()
+        return [call.kwargs["target"] for call in thread.call_args_list]
+
+    def test_backfill_mode_starts_only_the_backfill_once(self):
+        self.assertEqual(self._start(True), [pipeline.run_startup_backfill])
+
+    def test_normal_mode_starts_the_workers_and_no_backfill(self):
+        targets = self._start(False)
+        self.assertIn(pipeline.calculation_worker, targets)
+        self.assertNotIn(pipeline.run_startup_backfill, targets)
+
+    def test_startup_backfill_ignores_the_server_command_line(self):
+        module = mock.Mock()
+        module.main.return_value = 0
+        with mock.patch.object(pipeline.importlib.util, "spec_from_file_location"), \
+             mock.patch.object(
+                 pipeline.importlib.util, "module_from_spec", return_value=module
+             ):
+            pipeline.run_startup_backfill()
+        module.main.assert_called_once_with([])
+        self.assertTrue(pipeline.BACKFILL_SCRIPT_PATH.is_file())
+
+    def test_trigger_is_rejected_in_backfill_mode(self):
+        with mock.patch.object(pipeline, "BACKFILL_MODE", True), \
+             mock.patch.object(pipeline, "PIPELINE_AUTH_HEADER", "k"), \
+             mock.patch.object(pipeline.threading, "Thread") as thread:
+            response = pipeline.app.test_client().post(
+                "/trigger", headers={"x-pipeline-key": "k"}, json={"runId": "r1"}
+            )
+        self.assertEqual(response.status_code, 409)
+        thread.assert_not_called()
 
 
 class _SqliteOosCursor:

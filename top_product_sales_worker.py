@@ -236,14 +236,10 @@ VISUALIZE gross_sales TYPE table
                         timeout=60,
                     )
                     if response.status_code != 200:
-                        self.logger.warning(
-                            "%s ShopifyQL HTTP %s for top-product sales attempt %s/3: %s",
-                            self.log_prefix(brand),
-                            response.status_code,
-                            attempt,
-                            response.text[:500],
+                        # Raised so that three failures surface as an error, not as "no rows".
+                        raise ValueError(
+                            f"ShopifyQL HTTP {response.status_code}: {response.text[:500]}"
                         )
-                        continue
 
                     body = response.json()
                     if body.get("errors"):

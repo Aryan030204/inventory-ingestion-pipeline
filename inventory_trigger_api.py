@@ -1,4 +1,5 @@
 import base64
+import importlib.util
 import json
 import logging
 import os
@@ -75,6 +76,12 @@ CALCULATION_BATCH_MAX_ITEMS = int(
     os.environ.get("CALCULATION_BATCH_MAX_ITEMS", "100")
 )
 CALCULATE_30D = _is_truthy_env(os.environ.get("30DAYS_CALC"))
+# When true, the service runs the daily_inventory_summary backfill once at startup *instead of*
+# the background workers and /trigger ingestion.
+BACKFILL_MODE = _is_truthy_env(os.environ.get("BACKFILL_MODE"))
+BACKFILL_SCRIPT_PATH = (
+    Path(__file__).resolve().parent / "backfill scripts" / "backfill_daily_inventory_summary.py"
+)
 # The ingestion, cache and top-product-sales workers each run a cycle when the process starts. They wait
 # this long first (plus a fixed extra offset per worker) so a host/container restart does not start
 # every pipeline's heavy work at the same moment. Recurring schedules are unchanged.
@@ -1917,13 +1924,21 @@ def _ensure_daily_inventory_summary(cursor) -> None:
             variant_id BIGINT NOT NULL,
             units_sold INT NOT NULL DEFAULT 0,
             drr_7d DECIMAL(12,2) NOT NULL DEFAULT 0,
-            doh_7d DECIMAL(12,2) NOT NULL DEFAULT 0,
+            doh_7d DECIMAL(12,2) NULL DEFAULT 0,
             updated_at DATETIME NOT NULL,
             PRIMARY KEY (date, product_id, variant_id),
             KEY idx_variant_date (product_id, variant_id, date)
         )
         """
     )
+    # Tables created before backfill support have doh_7d NOT NULL; the backfill stores NULL
+    # when there is no stock level for a day.
+    cursor.execute("SHOW COLUMNS FROM daily_inventory_summary LIKE 'doh_7d'")
+    columns = cursor.fetchall()
+    if columns and columns[0]["Null"] == "NO":
+        cursor.execute(
+            "ALTER TABLE daily_inventory_summary MODIFY doh_7d DECIMAL(12,2) NULL DEFAULT 0"
+        )
 
 
 def _fetch_window_units(
@@ -2320,6 +2335,12 @@ def trigger_pipeline():
     if not run_id:
         return jsonify({"status": "error", "message": "runId is required"}), 400
 
+    if BACKFILL_MODE:
+        return (
+            jsonify({"status": "error", "message": "Pipeline is in backfill mode", "runId": run_id}),
+            409,
+        )
+
     threading.Thread(target=run_manual_trigger, args=(run_id,), daemon=True).start()
     return jsonify({"status": "success", "message": "Pipeline triggered", "runId": run_id}), 202
 
@@ -2341,6 +2362,30 @@ _background_workers_lock = threading.Lock()
 _background_workers_started = False
 
 
+def run_startup_backfill() -> None:
+    """Runs the backfill script once, in this process."""
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "backfill_daily_inventory_summary", BACKFILL_SCRIPT_PATH
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        # An explicit empty argv: sys.argv belongs to gunicorn here.
+        exit_code = module.main([])
+    except Exception as exc:
+        logger.exception("%s Startup backfill crashed: %s", log_prefix(), exc)
+        return
+
+    if exit_code:
+        logger.error("%s Startup backfill failed with exit code %s.", log_prefix(), exit_code)
+    else:
+        logger.info(
+            "%s Startup backfill finished. The pipeline stays idle until BACKFILL_MODE is "
+            "turned off and the container is recreated.",
+            log_prefix(),
+        )
+
+
 def start_background_workers() -> None:
     """Starts the calculation/ingestion/cache/top-product-sales/daily-summary worker threads.
 
@@ -2356,6 +2401,15 @@ def start_background_workers() -> None:
         _background_workers_started = True
 
     validate_environment()
+
+    if BACKFILL_MODE:
+        logger.warning(
+            "%s BACKFILL_MODE is on: running the backfill once. Background workers are NOT started.",
+            log_prefix(),
+        )
+        threading.Thread(target=run_startup_backfill, daemon=True).start()
+        return
+
     load_brand_context_cache(force=True)
 
     self_run = os.environ.get("SELF_RUN", "true").strip().lower() == "true"

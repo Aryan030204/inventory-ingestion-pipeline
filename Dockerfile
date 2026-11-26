@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY inventory_trigger_api.py .
 COPY top_product_sales_worker.py .
 COPY gunicorn.conf.py .
+COPY ["backfill scripts/", "backfill scripts/"]
 
 EXPOSE 8050
 
