@@ -8,6 +8,8 @@ Environment:
 Usage (from the repository root):
     python "backfill scripts/backfill_daily_inventory_summary.py" [--dry-run]
 
+Each date covers all tracked variants of that date's top 20 products by 7-day gross sales.
+
 Rows that already exist are kept. The table is created (or migrated) automatically.
 
 units_sold and the stock behind doh_7d come from Shopify, so backfilled rows can differ from the
@@ -123,12 +125,15 @@ def select_brands(brand_ids: Set[int]) -> List[Any]:
     return [brand for brand in brands if brand.brand_id in brand_ids]
 
 
-def build_inventory_query(since: date, until: date, offset: int = 0) -> str:
+def build_inventory_query(
+    since: date, until: date, product_ids: List[int], offset: int = 0
+) -> str:
+    id_list = ", ".join(str(int(product_id)) for product_id in product_ids)
     offset_clause = f" OFFSET {offset}" if offset > 0 else ""
     return f"""
 FROM inventory
   SHOW inventory_units_sold, ending_inventory_units
-  WHERE inventory_is_tracked = true
+  WHERE inventory_is_tracked = true AND product_id IN ({id_list})
   GROUP BY product_id, product_variant_id, day
   TIMESERIES day
   SINCE {since.isoformat()} UNTIL {until.isoformat()}
@@ -142,13 +147,15 @@ def _to_int(value: Any) -> Optional[int]:
     return int(Decimal(text)) if text else None
 
 
-def fetch_inventory_history(brand: Any, since: date, until: date) -> History:
+def fetch_inventory_history(
+    brand: Any, since: date, until: date, product_ids: List[int]
+) -> History:
     """Reads every page of the report for since..until (both inclusive)."""
     history: History = {}
     offset = 0
     while True:
         rows = SHOPIFY.fetch_shopifyql_table_data(
-            brand, build_inventory_query(since, until, offset)
+            brand, build_inventory_query(since, until, product_ids, offset)
         )
         if rows:
             missing = [name for name in REQUIRED_COLUMNS if name not in rows[0]]
@@ -226,42 +233,43 @@ def insert_missing_rows(brand: Any, rows: List[Tuple[Any, ...]]) -> None:
         connection.commit()
 
 
-def load_variants(brand: Any, dry_run: bool) -> Set[VariantKey]:
-    """Ensures the table (unless dry run) and returns the variants the nightly job covers."""
+def ensure_table(brand: Any) -> None:
     with pipeline.get_db_cursor(brand.brand_id) as (_, cursor, connection):
-        if not dry_run:
-            pipeline._ensure_daily_inventory_summary(cursor)
-            connection.commit()
-        cursor.execute("SELECT product_id, variant_id FROM top_products_inventory")
-        keys = (
-            pipeline._variant_sales_key(row.get("product_id"), row.get("variant_id"))
-            for row in cursor.fetchall()
-        )
-        return {key for key in keys if key is not None}
+        pipeline._ensure_daily_inventory_summary(cursor)
+        connection.commit()
 
 
 def backfill_brand(brand: Any, start: date, end: date, dry_run: bool = False) -> int:
     """Backfills one brand and returns how many rows were built (existing ones included)."""
     prefix = pipeline.log_prefix(brand)
-    variants = load_variants(brand, dry_run)
-    if not variants:
-        logger.info("%s No variants in top_products_inventory. Nothing to backfill.", prefix)
-        return 0
+    if not dry_run:
+        ensure_table(brand)
 
-    history: History = {}
     total = 0
-    # Start early so the first date has a full DRR window.
-    chunk_start = start - timedelta(days=DRR_WINDOW_DAYS - 1)
+    chunk_start = start
     while chunk_start <= end:
         chunk_end = min(chunk_start + timedelta(days=CHUNK_DAYS - 1), end)
-        for key, days in fetch_inventory_history(brand, chunk_start, chunk_end).items():
-            if key in variants:
-                history.setdefault(key, {}).update(days)
+        days = [
+            chunk_start + timedelta(days=offset)
+            for offset in range((chunk_end - chunk_start).days + 1)
+        ]
+        top_by_day = {day: set(pipeline.fetch_top_product_ids(brand, day)) for day in days}
+        product_ids = set().union(*top_by_day.values())
 
-        updated_at = datetime.now(pipeline.IST).replace(tzinfo=None, microsecond=0)
-        rows = build_summary_rows(
-            history, variants, max(chunk_start, start), chunk_end, updated_at
-        )
+        rows: List[Tuple[Any, ...]] = []
+        if product_ids:
+            # Start early so the first date of the chunk has a full DRR window.
+            history = fetch_inventory_history(
+                brand,
+                chunk_start - timedelta(days=DRR_WINDOW_DAYS - 1),
+                chunk_end,
+                sorted(product_ids),
+            )
+            updated_at = datetime.now(pipeline.IST).replace(tzinfo=None, microsecond=0)
+            for day in days:
+                variants = {key for key in history if key[0] in top_by_day[day]}
+                rows.extend(build_summary_rows(history, variants, day, day, updated_at))
+
         total += len(rows)
         if dry_run:
             logger.info(
@@ -275,13 +283,6 @@ def backfill_brand(brand: Any, start: date, end: date, dry_run: bool = False) ->
         else:
             insert_missing_rows(brand, rows)
             logger.info("%s Processed %s to %s: %s rows.", prefix, chunk_start, chunk_end, len(rows))
-
-        # Only the last 6 days are needed for the next chunk's windows.
-        keep_from = chunk_end - timedelta(days=DRR_WINDOW_DAYS - 2)
-        history = {
-            key: {day: value for day, value in days.items() if day >= keep_from}
-            for key, days in history.items()
-        }
         chunk_start = chunk_end + timedelta(days=1)
 
     return total

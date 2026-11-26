@@ -1083,7 +1083,10 @@ class DailySummaryTests(unittest.TestCase):
             stock={(1, 10): 20, (1, 11): 5}, units_7d={(1, 10): 14}, units_1d={(1, 10): 3}
         )
         connection = mock.Mock()
-        with _patch_summary_db(cursor, connection):
+        # Product 2 is in the table but is not a top product on that date.
+        cursor.stock[(2, 20)] = 50
+        with _patch_summary_db(cursor, connection), \
+             mock.patch.object(pipeline, "fetch_top_product_ids", return_value=[1]):
             written = pipeline.run_daily_summary_for_brand(_make_brand(), date(2026, 8, 11))
 
         self.assertEqual(written, 2)
@@ -1213,7 +1216,7 @@ class BackfillTests(unittest.TestCase):
                  backfill.SHOPIFY, "fetch_shopifyql_table_data", side_effect=pages
              ) as fetch:
             history = backfill.fetch_inventory_history(
-                _make_brand(), date(2026, 8, 1), date(2026, 8, 3)
+                _make_brand(), date(2026, 8, 1), date(2026, 8, 3), [1]
             )
         self.assertIn("OFFSET 2", fetch.call_args_list[1].args[1])
         self.assertEqual(
@@ -1231,7 +1234,7 @@ class BackfillTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 backfill.fetch_inventory_history(
-                    _make_brand(), date(2026, 8, 1), date(2026, 8, 1)
+                    _make_brand(), date(2026, 8, 1), date(2026, 8, 1), [1]
                 )
 
     def test_raw_formatter_does_not_turn_empty_stock_into_zero(self):
@@ -1270,33 +1273,51 @@ class BackfillTests(unittest.TestCase):
         self.assertIn("ON DUPLICATE KEY UPDATE date = date", cursor.executemany.call_args.args[0])
         connection.commit.assert_called_once()
 
-    def test_backfill_carries_the_drr_window_across_chunks(self):
-        def fetch(_brand, since, until):
-            days = (until - since).days + 1
-            return {(1, 10): {since + timedelta(days=i): (1, 5) for i in range(days)}}
+    def test_backfill_stores_only_each_dates_top_products(self):
+        def top(_brand, day):
+            return [1] if day < date(2026, 8, 17) else [2]
 
-        with mock.patch.object(backfill, "load_variants", return_value={(1, 10)}), \
+        def fetch(_brand, since, until, product_ids):
+            days = (until - since).days + 1
+            return {
+                (product_id, 10): {since + timedelta(days=i): (1, 5) for i in range(days)}
+                for product_id in product_ids
+            }
+
+        with mock.patch.object(backfill, "ensure_table"), \
+             mock.patch.object(pipeline, "fetch_top_product_ids", side_effect=top), \
              mock.patch.object(backfill, "fetch_inventory_history", side_effect=fetch), \
              mock.patch.object(backfill, "insert_missing_rows") as insert:
             total = backfill.backfill_brand(_make_brand(), date(2026, 8, 10), date(2026, 8, 25))
 
         rows = [row for call in insert.call_args_list for row in call.args[1]]
         self.assertEqual(total, 16)
-        self.assertEqual(len(rows), 16)
+        self.assertEqual(
+            [(row[0], row[1]) for row in rows],
+            [(f"2026-08-{day}", 1 if day < 17 else 2) for day in range(10, 26)],
+        )
+        # Every date has a full 7-day window, including a product that has just entered the list.
         self.assertEqual({row[4] for row in rows}, {"1.00"})
 
-    def test_dry_run_writes_nothing(self):
-        cursor = _FakeSummaryCursor({(1, 10): 20}, {}, {})
-        cursor.execute = mock.Mock(wraps=cursor.execute)
-        with _patch_summary_db(cursor, mock.Mock()), \
-             mock.patch.object(backfill, "fetch_inventory_history", return_value={}), \
-             mock.patch.object(backfill, "insert_missing_rows") as insert:
+    def test_dry_run_touches_no_database(self):
+        with mock.patch.object(pipeline, "get_db_cursor") as db, \
+             mock.patch.object(pipeline, "fetch_top_product_ids", return_value=[1]), \
+             mock.patch.object(backfill, "fetch_inventory_history", return_value={}):
             backfill.backfill_brand(
                 _make_brand(), date(2026, 8, 1), date(2026, 8, 2), dry_run=True
             )
-        insert.assert_not_called()
-        statements = [call.args[0].strip() for call in cursor.execute.call_args_list]
-        self.assertTrue(all(sql.startswith("SELECT") for sql in statements))
+        db.assert_not_called()
+
+    def test_top_products_rank_seven_days_to_the_date_and_stop_at_twenty(self):
+        rows = [{"product_id": None}] + [{"product_id": str(i)} for i in range(1, 25)]
+        with mock.patch.object(pipeline, "fetch_shopifyql_table_data", return_value=rows) as ql:
+            ids = pipeline.fetch_top_product_ids(_make_brand(), date(2026, 8, 11))
+        self.assertEqual(ids, list(range(1, 21)))
+        self.assertIn("SINCE 2026-08-05 UNTIL 2026-08-11", ql.call_args.args[1])
+
+    def test_inventory_query_is_limited_to_the_given_products(self):
+        query = backfill.build_inventory_query(date(2026, 8, 1), date(2026, 8, 7), [3, 4])
+        self.assertIn("product_id IN (3, 4)", query)
 
     def test_not_null_doh_column_is_migrated(self):
         for nullable, expected_alter in (("NO", True), ("YES", False)):

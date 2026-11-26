@@ -98,6 +98,9 @@ DAILY_SUMMARY_RUN_AT = dt_time(0, 40)
 DAILY_SUMMARY_CUTOFF = dt_time(6, 0)
 DAILY_SUMMARY_RETRY_S = 30 * 60
 DAILY_SUMMARY_CHUNK_SIZE = 500
+# Only these products get daily_inventory_summary rows: highest gross sales over the 7 days
+# ending on the row's date.
+DAILY_SUMMARY_TOP_PRODUCTS = 20
 
 
 def _wait_for_startup_slot(stop_event: threading.Event, offset_s: int = 0) -> bool:
@@ -1956,10 +1959,31 @@ def _fetch_window_units(
     return units
 
 
+def fetch_top_product_ids(brand: BrandContext, report_date) -> List[int]:
+    """Top products by gross sales for report_date and the 6 days before it, best first."""
+    since = report_date - timedelta(days=6)
+    # A few spare rows, because sales without a product (custom items) can take a slot.
+    shopifyql = (
+        "FROM sales SHOW gross_sales GROUP BY product_id "
+        f"SINCE {since.isoformat()} UNTIL {report_date.isoformat()} "
+        f"ORDER BY gross_sales DESC LIMIT {DAILY_SUMMARY_TOP_PRODUCTS + 5}"
+    )
+    product_ids: List[int] = []
+    for row in fetch_shopifyql_table_data(brand, shopifyql):
+        try:
+            product_id = extract_numeric_gid(row.get("product_id"), "product_id")
+        except ValueError:
+            continue
+        if product_id > 0 and product_id not in product_ids:
+            product_ids.append(product_id)
+    return product_ids[:DAILY_SUMMARY_TOP_PRODUCTS]
+
+
 def run_daily_summary_for_brand(
     brand: BrandContext, report_date, skip_existing: bool = False
 ) -> int:
-    """Writes one daily_inventory_summary row per variant in top_products_inventory.
+    """Writes one daily_inventory_summary row per variant of that date's top products,
+    for the variants present in top_products_inventory.
 
     units_sold and drr_7d use the same netting rule as the live DRR; doh_7d uses the stock
     level current at run time. updated_at is IST wall-clock time.
@@ -1980,13 +2004,20 @@ def run_daily_summary_for_brand(
                 )
                 return 0
 
+    # Fetched without holding a database connection: Shopify can make us wait.
+    top_product_ids = set(fetch_top_product_ids(brand, report_date))
+    if not top_product_ids:
+        logger.info("%s Daily summary found no product sales for %s.", log_prefix(brand), report_date)
+        return 0
+
+    with get_db_cursor(brand.brand_id) as (_, cursor, connection):
         cursor.execute(
             "SELECT product_id, variant_id, inventory_available FROM top_products_inventory"
         )
         stock_by_variant: Dict[Tuple[int, int], int] = {}
         for row in cursor.fetchall():
             variant_key = _variant_sales_key(row.get("product_id"), row.get("variant_id"))
-            if variant_key is not None:
+            if variant_key is not None and variant_key[0] in top_product_ids:
                 stock_by_variant[variant_key] = int(row.get("inventory_available") or 0)
 
         if not stock_by_variant:
