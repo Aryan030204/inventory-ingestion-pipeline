@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 import inventory_trigger_api as pipeline
+import top_product_sales_worker
 
 
 def _make_brand(**overrides):
@@ -1313,6 +1314,55 @@ class BackfillTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 backfill.SHOPIFY.fetch_shopifyql_table_data(_make_brand(), "FROM inventory")
         self.assertEqual(session.post.call_count, 3)
+
+
+class ShopifyThrottleTests(unittest.TestCase):
+    THROTTLED = {
+        "errors": [
+            {
+                "message": "Rate limited. Please retry later.",
+                "extensions": {
+                    "code": "THROTTLED",
+                    "cost": {"windowResetAt": "2026-11-26T17:11:00+00:00"},
+                },
+            }
+        ]
+    }
+
+    def test_wait_runs_until_the_window_resets(self):
+        now = datetime(2026, 11, 26, 17, 10, 16, tzinfo=timezone.utc)
+        self.assertEqual(
+            top_product_sales_worker.throttle_wait_seconds(self.THROTTLED["errors"], now), 45.0
+        )
+        self.assertIsNone(
+            top_product_sales_worker.throttle_wait_seconds([{"message": "bad query"}], now)
+        )
+
+    def _fetch(self, bodies):
+        session = mock.Mock()
+        session.post.side_effect = [
+            mock.Mock(status_code=200, json=mock.Mock(return_value=body)) for body in bodies
+        ]
+        with mock.patch.object(backfill.SHOPIFY, "make_shopifyql_session", return_value=session), \
+             mock.patch("top_product_sales_worker.time.sleep"):
+            rows = backfill.SHOPIFY.fetch_shopifyql_table_data(_make_brand(), "FROM inventory")
+        return rows, session.post.call_count
+
+    def test_throttling_does_not_use_up_the_error_attempts(self):
+        ok = {
+            "data": {
+                "shopifyqlQuery": {
+                    "tableData": {"columns": [{"name": "day"}], "rows": [{"day": "2026-08-01"}]}
+                }
+            }
+        }
+        rows, calls = self._fetch([self.THROTTLED] * 5 + [ok])
+        self.assertEqual(rows, [{"day": "2026-08-01"}])
+        self.assertEqual(calls, 6)
+
+    def test_endless_throttling_eventually_fails(self):
+        with self.assertRaises(ValueError):
+            self._fetch([self.THROTTLED] * 13)
 
 
 class StartupBackfillTests(unittest.TestCase):

@@ -24,6 +24,24 @@ TOP_PRODUCT_SALES_RUN_OFFSET_MINUTES = 23
 # The startup cycle waits this long (INVENTORY_STARTUP_DELAY_S + 120 s) so a restart does not start every
 # worker at once. The cycle skips brands already cached for today, so a late start loses nothing.
 TOP_PRODUCT_SALES_STARTUP_OFFSET_S = 120
+# Rate-limit waits are separate from the 3 error attempts, but bounded.
+SHOPIFYQL_MAX_THROTTLE_WAITS = 10
+
+
+def throttle_wait_seconds(errors: Any, now_utc: Optional[datetime] = None) -> Optional[float]:
+    """Seconds until Shopify's rate-limit window resets, or None if this is not throttling."""
+    for error in errors if isinstance(errors, list) else []:
+        extensions = (error.get("extensions") if isinstance(error, dict) else None) or {}
+        if extensions.get("code") != "THROTTLED":
+            continue
+        reset_at = (extensions.get("cost") or {}).get("windowResetAt")
+        try:
+            reset = datetime.fromisoformat(str(reset_at).replace("Z", "+00:00"))
+            wait = (reset - (now_utc or datetime.now(ZoneInfo("UTC")))).total_seconds() + 1
+        except (ValueError, TypeError):
+            wait = 60.0
+        return min(max(wait, 1.0), 120.0)
+    return None
 
 
 @dataclass(frozen=True)
@@ -227,7 +245,9 @@ VISUALIZE gross_sales TYPE table
         last_exc: Optional[Exception] = None
         session = self.make_shopifyql_session()
         try:
-            for attempt in range(1, 4):
+            attempt = 1
+            throttle_waits = 0
+            while attempt <= 3:
                 try:
                     response = session.post(
                         url,
@@ -243,6 +263,16 @@ VISUALIZE gross_sales TYPE table
 
                     body = response.json()
                     if body.get("errors"):
+                        wait = throttle_wait_seconds(body.get("errors"))
+                        if wait is not None and throttle_waits < SHOPIFYQL_MAX_THROTTLE_WAITS:
+                            throttle_waits += 1
+                            self.logger.info(
+                                "%s ShopifyQL rate limited. Waiting %.0fs for the window to reset.",
+                                self.log_prefix(brand),
+                                wait,
+                            )
+                            time.sleep(wait)
+                            continue
                         raise ValueError(
                             f"GraphQL errors: {json.dumps(body.get('errors'), separators=(',', ':'))}"
                         )
@@ -257,7 +287,7 @@ VISUALIZE gross_sales TYPE table
                 except Exception as exc:
                     last_exc = exc
                     self.logger.warning(
-                        "%s ShopifyQL top-product sales fetch failed attempt %s/3: %s",
+                        "%s ShopifyQL fetch failed attempt %s/3: %s",
                         self.log_prefix(brand),
                         attempt,
                         exc,
@@ -268,6 +298,7 @@ VISUALIZE gross_sales TYPE table
                         pass
                     session = self.make_shopifyql_session()
                     time.sleep(2**attempt)
+                    attempt += 1
         finally:
             try:
                 session.close()
