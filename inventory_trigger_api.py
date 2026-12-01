@@ -26,6 +26,7 @@ from dotenv import load_dotenv
 from mysql.connector import pooling
 from flask import Flask, request, jsonify
 
+from oos_lost_revenue import run_oos_revenue_cycle
 from top_product_sales_worker import (
     DEFAULT_STORE_TIMEZONE,
     TOP_PRODUCT_SALES_CACHE_TTL_SECONDS,
@@ -90,6 +91,9 @@ INGESTION_STARTUP_OFFSET_S = 0
 CACHE_STARTUP_OFFSET_S = 60
 TOP_PRODUCT_SALES_STARTUP_OFFSET_S = 120
 DAILY_SUMMARY_STARTUP_OFFSET_S = 180
+OOS_REVENUE_STARTUP_OFFSET_S = 240
+# How often estimated revenue at risk from stockouts is recalculated.
+OOS_REVENUE_INTERVAL_S = 60 * 60
 
 # daily_inventory_summary: written once a night for the previous IST day. Runs are only allowed inside
 # this window, because the stock level saved is whatever is current when the job runs.
@@ -2139,6 +2143,22 @@ def daily_summary_worker(stop_event: threading.Event) -> None:
         _run_daily_summary_window(stop_event, skip_existing=False)
 
 
+def oos_revenue_worker(stop_event: threading.Event) -> None:
+    logger.info(
+        "%s oosRevenueWorker started. interval=%s seconds", log_prefix(), OOS_REVENUE_INTERVAL_S
+    )
+    if _wait_for_startup_slot(stop_event, OOS_REVENUE_STARTUP_OFFSET_S):
+        return
+
+    while not stop_event.is_set():
+        try:
+            run_oos_revenue_cycle(get_active_brands, get_db_cursor, log_prefix)
+        except Exception as exc:
+            logger.exception("%s oosRevenueWorker failed: %s", log_prefix(), exc)
+        if stop_event.wait(OOS_REVENUE_INTERVAL_S):
+            break
+
+
 def calculation_worker(stop_event: threading.Event) -> None:
     redis_client = get_redis_client()
     logger.info(
@@ -2418,7 +2438,7 @@ def run_startup_backfill() -> None:
 
 
 def start_background_workers() -> None:
-    """Starts the calculation/ingestion/cache/top-product-sales/daily-summary worker threads.
+    """Starts the calculation/ingestion/cache/top-product-sales/daily-summary/OOS-revenue threads.
 
     Idempotent: safe to call multiple times (e.g. once per gunicorn worker
     process via post_fork) without starting duplicate threads within the
@@ -2450,6 +2470,7 @@ def start_background_workers() -> None:
         threading.Thread(target=top_product_sales_worker, args=(stop_event,), daemon=True),
         threading.Thread(target=cache_worker, args=(stop_event,), daemon=True),
         threading.Thread(target=daily_summary_worker, args=(stop_event,), daemon=True),
+        threading.Thread(target=oos_revenue_worker, args=(stop_event,), daemon=True),
     ]
 
     # Calculation worker always runs. SELF_RUN controls only ingestion scheduling.

@@ -16,6 +16,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY inventory_trigger_api.py .
 COPY top_product_sales_worker.py .
+COPY oos_lost_revenue.py .
+COPY oos_lost_revenue_backtest.py .
 COPY gunicorn.conf.py .
 COPY ["backfill scripts/", "backfill scripts/"]
 
