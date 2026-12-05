@@ -6,6 +6,7 @@ that database, so point them at a throwaway server only.
 """
 
 import os
+import re
 import sqlite3
 import unittest
 from contextlib import contextmanager
@@ -336,10 +337,14 @@ class _SqliteCursor:
                 for column in self._connection.execute(f"PRAGMA index_info({index['name']})")
             ]
             return
-        if sql.startswith("SHOW COLUMNS FROM shopify_orders"):
-            self._rows = [{"Type": "varchar(50)"}]
+        shown = re.match(r"SHOW COLUMNS FROM (\w+) LIKE '(\w+)'", sql)
+        if shown:
+            table, column = shown.groups()
+            names = [row["name"] for row in self._connection.execute(f"PRAGMA table_info({table})")]
+            self._rows = [{"Field": column, "Type": "varchar(50)"}] if column in names else []
             return
         sql = sql.replace(" ALGORITHM=INPLACE LOCK=NONE", "")
+        sql = re.sub(r" AFTER \w+$", "", sql)
         if self.fail_variant_id and params and str(self.fail_variant_id) == params[0]:
             raise RuntimeError("boom")
         self._cursor.execute(self._translate(sql), self._adapt(params))
@@ -365,7 +370,7 @@ def _make_database(with_index=True):
             order_id TEXT, product_id TEXT, variant_id TEXT, created_date TEXT,
             created_time TEXT, line_item_quantity INTEGER, line_item_price REAL,
             line_item_total_discount REAL, discount_amount_per_line_item REAL,
-            total_discounts REAL);
+            total_discounts REAL, currency TEXT);
         CREATE TABLE returns_fact (order_id TEXT, event_type TEXT);
         """
     )
@@ -385,13 +390,21 @@ def _add_period(db, pid, start, end, product=10, variant=100):
     )
 
 
+ORDER_COLUMNS = (
+    "order_id, product_id, variant_id, created_date, created_time, line_item_quantity, "
+    "line_item_price, line_item_total_discount, discount_amount_per_line_item, "
+    "total_discounts, currency"
+)
+
+
 def _add_line(db, order, utc, quantity=1, price=100.0, discount=None, product=10, variant=100,
-              allocated=None, order_discount=None):
+              allocated=None, order_discount=None, currency="INR"):
     local = core.utc_to_store(utc, IST)
     db.execute(
-        "INSERT INTO shopify_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        f"INSERT INTO shopify_orders ({ORDER_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (order, str(product), str(variant), local.date().isoformat(),
-         local.time().isoformat(), quantity, price, discount, allocated, order_discount),
+         local.time().isoformat(), quantity, price, discount, allocated, order_discount,
+         currency),
     )
 
 
@@ -483,7 +496,8 @@ class DatabaseTests(unittest.TestCase):
         _add_period(self.db, 1, NOW - 5 * D, NOW - 4 * D, variant=100)
         _add_period(self.db, 2, NOW - 5 * D, NOW - 4 * D, variant=200)
         self.db.execute(
-            "INSERT INTO shopify_orders VALUES ('x', '10', '100', ?, 'noon', 1, 1, 0, 0, 0)",
+            f"INSERT INTO shopify_orders ({ORDER_COLUMNS}) "
+            "VALUES ('x', '10', '100', ?, 'noon', 1, 1, 0, 0, 0, 'INR')",
             ((NOW - 5 * D).date().isoformat(),),
         )
         counts = self.run_job()
@@ -694,6 +708,104 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(backtest.score(samples), {"wape": 0.75, "bias": -0.25, "mae": 7.5})
 
 
+class CurrencyTests(unittest.TestCase):
+    def setUp(self):
+        self.db, self.cursor = _make_database()
+
+    def run_job(self, now=NOW):
+        return core.run_for_database(self.cursor, self.db, IST, now=now)
+
+    def test_normalize_currency(self):
+        self.assertEqual(core.normalize_currency(" usd "), "USD")
+        self.assertEqual(core.normalize_currency(b"EUR"), "EUR")
+        for bad in (None, "", "US", "USDX", "12$"):
+            self.assertIsNone(core.normalize_currency(bad), bad)
+
+    def test_store_currency_is_stored_on_every_estimate(self):
+        _add_period(self.db, 1, NOW - 5 * D, NOW - 4 * D)
+        _add_period(self.db, 2, NOW - 5 * D, NOW - 4 * D, variant=200)  # no sales
+        _add_line(self.db, "a", NOW - 5 * D - H, price=40, currency="USD")
+        self.run_job()
+        rows = _estimates(self.db)
+        self.assertEqual({row["currency"] for row in rows.values()}, {"USD"})
+        self.assertEqual(rows[1]["estimated_lost_revenue"], 40.0)
+
+    def test_currency_comes_from_first_line_of_an_order(self):
+        # Later lines of an order have currency NULL, as aws_pipeline writes them.
+        _add_period(self.db, 1, NOW - 5 * D, NOW - 4 * D)
+        _add_line(self.db, "a", NOW - 5 * D - H, currency=None)
+        _add_line(self.db, "a", NOW - 5 * D - H, variant=300, currency="GBP")
+        self.run_job()
+        self.assertEqual(_estimates(self.db)[1]["currency"], "GBP")
+
+    def test_fallback_when_no_line_in_the_run_carries_a_currency(self):
+        _add_period(self.db, 1, NOW - 5 * D, NOW - 4 * D)
+        _add_line(self.db, "a", NOW - 5 * D - H, currency=None)
+        _add_line(self.db, "old", NOW - 90 * D, variant=999, currency="AED")
+        self.run_job()
+        self.assertEqual(_estimates(self.db)[1]["currency"], "AED")
+
+    def test_most_recent_currency_wins_when_several_exist(self):
+        _add_period(self.db, 1, NOW - 5 * D, NOW - 4 * D)
+        _add_line(self.db, "a", NOW - 5 * D - 3 * H, currency="INR")
+        _add_line(self.db, "b", NOW - 5 * D - H, currency="USD")
+        with self.assertLogs(core.logger, "WARNING"):
+            self.run_job()
+        self.assertEqual(_estimates(self.db)[1]["currency"], "USD")
+
+    def test_unknown_currency_is_null_not_guessed(self):
+        _add_period(self.db, 1, NOW - 5 * D, NOW - 4 * D)
+        _add_line(self.db, "a", NOW - 5 * D - H, currency=None)
+        self.run_job()
+        row = _estimates(self.db)[1]
+        self.assertIsNone(row["currency"])
+        self.assertEqual(row["estimated_lost_revenue"], 100.0)
+
+    def test_orders_table_without_currency_column_still_works(self):
+        self.db.execute("ALTER TABLE shopify_orders DROP COLUMN currency")
+        _add_period(self.db, 1, NOW - 5 * D, NOW - 4 * D)
+        self.db.execute(
+            "INSERT INTO shopify_orders (order_id, product_id, variant_id, created_date, "
+            "created_time, line_item_quantity, line_item_price) VALUES ('a', '10', '100', ?, ?, 1, 100)",
+            ((NOW - 5 * D).date().isoformat(), "10:00:00"),
+        )
+        self.run_job()
+        self.assertIsNone(_estimates(self.db)[1]["currency"])
+        sql = [q for q in self.cursor.queries if "SELECT o.order_id" in q][0]
+        self.assertIn("NULL AS currency", sql)
+
+    def test_existing_table_gets_column_and_frozen_rows_are_backfilled(self):
+        old_columns = ", ".join(c for c in core.ESTIMATE_COLUMNS if c != "currency")
+        self.db.execute(
+            f"CREATE TABLE oos_lost_revenue_estimates ({old_columns}, "
+            "UNIQUE (oos_period_id, calc_version))"
+        )
+        # Closed long ago and already estimated: frozen, never recalculated.
+        _add_period(self.db, 1, NOW - 60 * D, NOW - 50 * D)
+        self.db.execute(
+            "INSERT INTO oos_lost_revenue_estimates (oos_period_id, calc_version, is_open, "
+            "calculation_status, calculated_at) VALUES (1, 'v1', 0, 'OK', ?)",
+            ((NOW - 40 * D).isoformat(" "),),
+        )
+        _add_period(self.db, 2, NOW - 5 * D, NOW - 4 * D)
+        _add_line(self.db, "a", NOW - 5 * D - H, currency="SGD")
+        counts = self.run_job()
+        self.assertEqual(counts["skipped_frozen"], 1)
+        rows = _estimates(self.db)
+        self.assertEqual((rows[1]["currency"], rows[2]["currency"]), ("SGD", "SGD"))
+        self.assertEqual(rows[1]["calculated_at"], (NOW - 40 * D).isoformat(" "))
+        self.run_job()  # column already there: no second ALTER
+        alters = [q for q in self.cursor.queries if q.startswith("ALTER TABLE")]
+        self.assertEqual(len(alters), 1)
+
+    def test_backtest_report_names_the_currency(self):
+        periods, lines, start, end = backtest.build_fixture(variants=2, days=20)
+        report = backtest.run_backtest(periods, lines, start, end)
+        self.assertNotIn("store currency", backtest.format_report("x", report))
+        report["currency"] = "CAD"
+        self.assertIn("MAE in store currency: CAD", backtest.format_report("x", report))
+
+
 # ---------------------------------------------------------------------------
 # MySQL (opt-in, throwaway server)
 # ---------------------------------------------------------------------------
@@ -723,7 +835,7 @@ class MySqlIntegrationTests(unittest.TestCase):
             "CREATE TABLE shopify_orders (order_id VARCHAR(50), product_id VARCHAR(50), "
             "variant_id VARCHAR(50), created_date VARCHAR(10), created_time VARCHAR(8), "
             "line_item_quantity INT, line_item_price FLOAT, line_item_total_discount FLOAT, "
-            "discount_amount_per_line_item DOUBLE, total_discounts FLOAT)"
+            "discount_amount_per_line_item DOUBLE, total_discounts FLOAT, currency VARCHAR(10))"
         )
         self.cursor.execute(
             "CREATE TABLE returns_fact (order_id BIGINT NOT NULL, event_date DATE NOT NULL, "
@@ -740,8 +852,8 @@ class MySqlIntegrationTests(unittest.TestCase):
 
         core.ensure_orders_index(self.cursor)
         self.cursor.execute(
-            "INSERT INTO shopify_orders VALUES "
-            "('1','10','100','2026-11-01','10:00:00',3,100,0,45,45)"
+            f"INSERT INTO shopify_orders ({ORDER_COLUMNS}) VALUES "
+            "('1','10','100','2026-11-01','10:00:00',3,100,0,45,45,'USD')"
         )
         self.db.commit()
         with backtest.read_only(self.cursor, self.db) as reader:
@@ -784,7 +896,8 @@ class MySqlIntegrationTests(unittest.TestCase):
         ]:
             local = core.utc_to_store(at, IST)
             self.cursor.execute(
-                "INSERT INTO shopify_orders VALUES (%s, '10', %s, %s, %s, 1, %s, 0, %s, NULL)",
+                f"INSERT INTO shopify_orders ({ORDER_COLUMNS}) "
+                "VALUES (%s, '10', %s, %s, %s, 1, %s, 0, %s, NULL, 'USD')",
                 (order, str(variant), local.date().isoformat(), local.time().isoformat(),
                  price, discount),
             )
@@ -806,6 +919,47 @@ class MySqlIntegrationTests(unittest.TestCase):
         self.assertIn("CAPPED", rows[1]["quality_flags"])
         self.assertEqual(rows[1]["estimated_lost_revenue"], Decimal("3000.00"))
         self.assertEqual(rows[2]["calculation_status"], "INVALID_HISTORY")
+        self.assertEqual({row["currency"] for row in rows}, {"USD"})
+
+    def test_existing_table_without_currency_gets_the_column_and_a_backfill(self):
+        old_ddl = core.TABLE_DDL.replace("    currency CHAR(3) NULL,\n", "")
+        self.assertNotIn("currency", old_ddl)
+        self.cursor.execute(old_ddl)
+        self.cursor.execute(
+            "INSERT INTO oos_lost_revenue_estimates "
+            "(oos_period_id, calc_version, calculation_status, calculated_at) "
+            "VALUES (99, 'v1', 'INSUFFICIENT_DATA', %s)",
+            (NOW,),
+        )
+        self.cursor.execute(
+            f"INSERT INTO shopify_orders ({ORDER_COLUMNS}) "
+            "VALUES ('1','10','100','2026-11-01','10:00:00',1,100,0,NULL,NULL,'EUR')"
+        )
+        core.ensure_orders_index(self.cursor)
+        self.db.commit()
+        core.run_for_database(self.cursor, self.db, IST, now=NOW)
+        core.ensure_table(self.cursor)  # second call is a no-op
+        self.cursor.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = DATABASE() AND table_name = 'oos_lost_revenue_estimates' "
+            "ORDER BY ordinal_position"
+        )
+        columns = [list(row.values())[0] for row in self.cursor.fetchall()]
+        self.assertEqual(columns[columns.index("estimated_lost_revenue") + 1], "currency")
+        self.cursor.execute("SELECT currency FROM oos_lost_revenue_estimates")
+        self.assertEqual({row["currency"] for row in self.cursor.fetchall()}, {"EUR"})
+
+    def test_currency_migration_file_is_rerunnable(self):
+        self.cursor.execute(core.TABLE_DDL.replace("    currency CHAR(3) NULL,\n", ""))
+        text = (Path(__file__).parent / "migrations" /
+                "003_oos_lost_revenue_estimates_currency.sql").read_text(encoding="utf-8")
+        body = "\n".join(x for x in text.splitlines() if not x.startswith("--"))
+        for _ in range(2):
+            for statement in filter(str.strip, body.split(";\n")):
+                self.cursor.execute(statement.strip().rstrip(";"))
+                if self.cursor.with_rows:
+                    self.cursor.fetchall()
+        self.assertTrue(core.has_column(self.cursor, "oos_lost_revenue_estimates", "currency"))
 
 
 if __name__ == "__main__":

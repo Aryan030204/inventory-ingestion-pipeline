@@ -469,6 +469,10 @@ def format_report(title: str, report: Dict[str, Any]) -> str:
     out = [
         f"=== {title} ===",
         f"history_start={report['history_start']} data_end={report['data_end']}",
+    ]
+    if "currency" in report:
+        out.append(f"MAE in store currency: {report['currency'] or 'UNKNOWN'}")
+    out += [
         "",
         "RAW MODEL ACCURACY (24h floor not applied)",
         "model dur  samples variants   WAPE    bias       MAE  zero%",
@@ -579,10 +583,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                             (history_start or data_end).date().isoformat(),
                             sorted({variant for _, variant in lines})[:200],
                         )
+                        currency = core.detect_store_currency(reader)
                 reports[brand.brand_name] = run_backtest(
                     periods, lines, history_start, data_end, args.min_variant_orders
                 )
                 reports[brand.brand_name]["database"] = facts
+                reports[brand.brand_name]["currency"] = currency
             except Exception as exc:
                 failed = True
                 pipeline.logger.exception("%s Backtest failed: %s", pipeline.log_prefix(brand), exc)

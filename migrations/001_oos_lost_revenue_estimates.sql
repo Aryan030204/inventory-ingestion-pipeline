@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS oos_lost_revenue_estimates (
     baseline_revenue_rate DECIMAL(18,6) NULL,
     estimated_lost_units DECIMAL(14,2) NULL,
     estimated_lost_revenue DECIMAL(16,2) NULL,
+    currency CHAR(3) NULL,
     calculation_status VARCHAR(20) NOT NULL,
     quality_flags VARCHAR(255) NOT NULL DEFAULT '',
     status_reason VARCHAR(255) NULL,

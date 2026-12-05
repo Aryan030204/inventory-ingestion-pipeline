@@ -30,6 +30,11 @@ cancelled according to returns_fact are excluded. Refunds are not subtracted (re
 has no variant), and shipping and tax are not added. Substitution between variants is not
 modelled.
 
+Currency: Shopify gives line prices and discount allocations in the shop currency, so every
+amount is in the store's currency. Nothing is converted. Each brand's ISO 4217 code is read
+from shopify_orders.currency (filled on the first line of each order only) and stored on
+every estimate, so brands with different currencies must never be summed together.
+
 Time zones: inventory_oos_history holds naive UTC. shopify_orders.created_date and
 created_time are assumed to be the store-local wall clock of brand.store_timezone. All
 arithmetic here is in naive UTC; windows are half-open, [start, end).
@@ -111,6 +116,7 @@ CREATE TABLE IF NOT EXISTS oos_lost_revenue_estimates (
     baseline_revenue_rate DECIMAL(18,6) NULL,
     estimated_lost_units DECIMAL(14,2) NULL,
     estimated_lost_revenue DECIMAL(16,2) NULL,
+    currency CHAR(3) NULL,
     calculation_status VARCHAR(20) NOT NULL,
     quality_flags VARCHAR(255) NOT NULL DEFAULT '',
     status_reason VARCHAR(255) NULL,
@@ -139,6 +145,7 @@ ESTIMATE_COLUMNS = (
     "baseline_revenue_rate",
     "estimated_lost_units",
     "estimated_lost_revenue",
+    "currency",
     "calculation_status",
     "quality_flags",
     "status_reason",
@@ -202,6 +209,7 @@ class Estimate:
     baseline_revenue_rate: Optional[Decimal] = None
     estimated_lost_units: Optional[Decimal] = None
     estimated_lost_revenue: Optional[Decimal] = None
+    currency: Optional[str] = None  # store currency of every amount above
     calc_version: str = CALC_VERSION
 
     def row(self) -> Tuple[Any, ...]:
@@ -487,8 +495,53 @@ def needs_calculation(
 # ---------------------------------------------------------------------------
 # Database access
 # ---------------------------------------------------------------------------
+def has_column(cursor, table: str, column: str) -> bool:
+    cursor.execute(f"SHOW COLUMNS FROM {table} LIKE '{column}'")
+    return bool(cursor.fetchall())
+
+
 def ensure_table(cursor) -> None:
     cursor.execute(TABLE_DDL)
+    # Tables created before currency was stored get the column added in place.
+    if not has_column(cursor, "oos_lost_revenue_estimates", "currency"):
+        cursor.execute(
+            "ALTER TABLE oos_lost_revenue_estimates "
+            "ADD COLUMN currency CHAR(3) NULL AFTER estimated_lost_revenue"
+        )
+        logger.info("Added currency column to oos_lost_revenue_estimates.")
+
+
+def normalize_currency(value: Any) -> Optional[str]:
+    """An ISO 4217 code such as 'INR' or 'USD', or None if the value is not one."""
+    if value is None:
+        return None
+    code = _text(value).strip().upper()
+    return code if len(code) == 3 and code.isalpha() else None
+
+
+def detect_store_currency(cursor) -> Optional[str]:
+    """Fallback when the run's own order lines carried no currency.
+
+    Stops at the first order that has one; shops rarely change currency.
+    """
+    cursor.execute(
+        "SELECT currency FROM shopify_orders "
+        "WHERE currency IS NOT NULL AND currency <> '' LIMIT 1"
+    )
+    rows = cursor.fetchall()
+    return normalize_currency(rows[0]["currency"]) if rows else None
+
+
+def choose_store_currency(seen: Dict[str, datetime]) -> Optional[str]:
+    """The most recently used code among the order lines read in this run."""
+    if not seen:
+        return None
+    if len(seen) > 1:
+        logger.warning(
+            "shopify_orders contains several currencies %s; using the most recent one.",
+            sorted(seen),
+        )
+    return max(seen, key=lambda code: (seen[code], code))
 
 
 class MissingOrdersIndexError(RuntimeError):
@@ -593,17 +646,22 @@ def fetch_stored_state(cursor) -> Dict[int, bool]:
 
 
 def build_order_lines_query(
-    variant_ids: Sequence[int], first_date: date, last_date: date
+    variant_ids: Sequence[int],
+    first_date: date,
+    last_date: date,
+    include_currency: bool = True,
 ) -> Tuple[str, Tuple[Any, ...]]:
     """Non-cancelled lines for the variants between two store-local dates (inclusive).
 
     product_id and variant_id are strings in shopify_orders, so parameters are strings too.
     """
     placeholders = ", ".join(["%s"] * len(variant_ids))
+    currency = "o.currency" if include_currency else "NULL AS currency"
     sql = f"""
         SELECT o.order_id, o.product_id, o.variant_id, o.created_date, o.created_time,
                o.line_item_quantity, o.line_item_price,
-               o.discount_amount_per_line_item, o.line_item_total_discount
+               o.discount_amount_per_line_item, o.line_item_total_discount,
+               {currency}
         FROM shopify_orders o
         WHERE o.variant_id IN ({placeholders})
           AND o.created_date >= %s
@@ -626,11 +684,14 @@ def fetch_order_lines(
     cursor,
     ranges: Dict[VariantKey, Tuple[datetime, datetime]],
     store_timezone: str,
+    currencies: Optional[Dict[str, datetime]] = None,
+    include_currency: bool = True,
 ) -> Tuple[Dict[VariantKey, List[OrderLine]], Dict[VariantKey, str]]:
     """Fetches lines for each variant's UTC range, in batches.
 
     Returns (lines per variant, error per variant whose lines could not be read). A variant
     with an error must not be estimated: missing lines would understate it silently.
+    If currencies is given, it is filled with each currency code seen -> latest order time.
     """
     lines: Dict[VariantKey, List[OrderLine]] = defaultdict(list)
     errors: Dict[VariantKey, str] = {}
@@ -643,7 +704,10 @@ def fetch_order_lines(
         first = utc_to_store(min(ranges[key][0] for key in chunk), store_timezone)
         last = utc_to_store(max(ranges[key][1] for key in chunk), store_timezone)
         sql, params = build_order_lines_query(
-            sorted({variant_id for _product_id, variant_id in chunk}), first.date(), last.date()
+            sorted({variant_id for _product_id, variant_id in chunk}),
+            first.date(),
+            last.date(),
+            include_currency,
         )
         try:
             cursor.execute(sql, params)
@@ -662,10 +726,14 @@ def fetch_order_lines(
                 continue
             try:
                 local = parse_order_timestamp(row["created_date"], row["created_time"])
+                ordered_at = store_to_utc(local, store_timezone)
+                code = normalize_currency(row.get("currency"))
+                if currencies is not None and code is not None:
+                    currencies[code] = max(currencies.get(code, ordered_at), ordered_at)
                 lines[key].append(
                     OrderLine(
                         order_id=str(row["order_id"]),
-                        ordered_at=store_to_utc(local, store_timezone),
+                        ordered_at=ordered_at,
                         quantity=int(row["line_item_quantity"] or 0),
                         revenue=line_revenue(
                             row["line_item_quantity"],
@@ -762,7 +830,20 @@ def run_for_database(
         ranges[period.key] = (
             (low, end) if current is None else (min(current[0], low), max(current[1], end))
         )
-    lines, errors = fetch_order_lines(cursor, ranges, store_timezone)
+    include_currency = has_column(cursor, "shopify_orders", "currency")
+    seen_currencies: Dict[str, datetime] = {}
+    lines, errors = fetch_order_lines(
+        cursor, ranges, store_timezone, seen_currencies, include_currency
+    )
+    currency = choose_store_currency(seen_currencies)
+    if currency is None and include_currency:
+        currency = detect_store_currency(cursor)
+    if currency is None:
+        logger.warning(
+            "Store currency unknown (shopify_orders.currency %s); estimates are stored "
+            "with currency NULL.",
+            "is empty" if include_currency else "does not exist",
+        )
 
     estimates: List[Estimate] = []
     failures = unreadable
@@ -771,17 +852,24 @@ def run_for_database(
             if period.key in errors:
                 raise RuntimeError(errors[period.key])
             siblings = by_variant.get(period.key, [period])
-            estimates.append(
-                calculate_estimate(
-                    period, siblings, lines.get(period.key, []), tracking_start, now
-                )
+            estimate = calculate_estimate(
+                period, siblings, lines.get(period.key, []), tracking_start, now
             )
+            estimate.currency = currency
+            estimates.append(estimate)
         except Exception as exc:
             failures += 1
             logger.error("OOS estimate failed for oos_period_id=%s: %s", period.id, exc)
 
     write_failures = upsert_estimates(cursor, estimates)
+    if currency is not None:
+        # Frozen rows written before currency was stored are not recalculated; label them.
+        cursor.execute(
+            "UPDATE oos_lost_revenue_estimates SET currency = %s WHERE currency IS NULL",
+            (currency,),
+        )
     connection.commit()
+    logger.info("OOS revenue-at-risk amounts are in store currency %s.", currency or "UNKNOWN")
 
     statuses = Counter(estimate.calculation_status for estimate in estimates)
     return {
