@@ -4,9 +4,12 @@ A window in which the variant was in stock is treated as if it were a stockout. 
 revenue predicted from the sales before it is compared with the sales inside it.
 
 Models (D is the simulated stockout duration):
-    A   baseline = min(D, 7 days)                  the production rule
+    A   baseline = D up to 7 days, else 30 days    the production rule
     B1  baseline = min(max(D, 24 hours), 7 days)
     B2  baseline = 7 days
+
+Simulated durations go up to 7 days, so 7 days of history before each window is enough for
+every model.
 
 "raw" metrics score the rate formula on every window, so durations under 24 hours can still
 be compared. "production" metrics score only windows that would get a number under the
@@ -47,10 +50,12 @@ DURATIONS = (
     ("3d", timedelta(days=3)),
     ("7d", timedelta(days=7)),
 )
+# Longest baseline any model needs for the durations above.
+LOOKBACK = timedelta(days=7)
 MODELS = {
-    "A": lambda duration: min(duration, core.MAX_BASELINE),
-    "B1": lambda duration: min(max(duration, core.MIN_BASELINE), core.MAX_BASELINE),
-    "B2": lambda duration: core.MAX_BASELINE,
+    "A": core.baseline_length,
+    "B1": lambda duration: min(max(duration, core.MIN_BASELINE), LOOKBACK),
+    "B2": lambda duration: LOOKBACK,
 }
 # Used only to report a low-confidence share and error by volume; production has no
 # order-count threshold.
@@ -114,7 +119,7 @@ def generate_samples(
             exclusions["variants: too few orders"] += 1
             continue
         # A variant cannot be assumed in stock before its first sale.
-        first_start = max(history_start, usable[0].ordered_at) + core.MAX_BASELINE
+        first_start = max(history_start, usable[0].ordered_at) + LOOKBACK
 
         for label, duration in DURATIONS:
             window_start = first_start
@@ -123,7 +128,7 @@ def generate_samples(
                 continue
             while window_start + duration <= data_end:
                 window_end = window_start + duration
-                span_start = window_start - core.MAX_BASELINE
+                span_start = window_start - LOOKBACK
                 if any(
                     start < window_end and end > span_start for start, end in blocked.get(key, [])
                 ):

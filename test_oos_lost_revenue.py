@@ -43,9 +43,10 @@ def calculate(target, siblings=None, lines=(), tracking=OLD_TRACKING, now=NOW):
 
 
 class BaselineDurationTests(unittest.TestCase):
-    def test_baseline_equals_duration_capped_at_seven_days(self):
+    def test_baseline_matches_duration_up_to_seven_days_then_thirty_days(self):
         cases = [(H, H), (12 * H, 12 * H), (24 * H, 24 * H), (3 * D, 3 * D),
-                 (7 * D, 7 * D), (10 * D, 7 * D)]
+                 (7 * D, 7 * D), (7 * D + H, 30 * D), (10 * D, 30 * D), (20 * D, 30 * D),
+                 (30 * D, 30 * D)]
         for duration, expected in cases:
             with self.subTest(duration=duration):
                 start, end, shortened = core.baseline_window(OOS_START, duration, [])
@@ -56,10 +57,11 @@ class BaselineDurationTests(unittest.TestCase):
             period(end=OOS_START + 10 * D),
             lines=[line(OOS_START - D, quantity=7, revenue="700")],
         )
-        self.assertEqual(estimate.baseline_duration_hours, Decimal("168.0000"))
-        self.assertEqual(estimate.estimated_lost_revenue, Decimal("1000.00"))
-        self.assertEqual(estimate.estimated_lost_units, Decimal("10.00"))
-        self.assertEqual(estimate.baseline_revenue_rate, Decimal("4.166667"))
+        # 10-day OOS: 30-day baseline. 700 / 720 h * 240 h.
+        self.assertEqual(estimate.baseline_duration_hours, Decimal("720.0000"))
+        self.assertEqual(estimate.estimated_lost_revenue, Decimal("233.33"))
+        self.assertEqual(estimate.estimated_lost_units, Decimal("2.33"))
+        self.assertEqual(estimate.baseline_revenue_rate, Decimal("0.972222"))
         self.assertEqual(estimate.calculation_status, "OK")
 
 
@@ -231,7 +233,8 @@ class OpenOosTests(unittest.TestCase):
         estimate = calculate(target, lines=[line(start - D, revenue="700")], tracking=start - 60 * D)
         self.assertEqual(estimate.effective_end_at, start + 30 * D)
         self.assertIn(core.FLAG_CAPPED, estimate.flags)
-        self.assertEqual(estimate.estimated_lost_revenue, Decimal("3000.00"))
+        self.assertEqual(estimate.baseline_started_at, start - 30 * D)
+        self.assertEqual(estimate.estimated_lost_revenue, Decimal("700.00"))
 
     def test_exactly_thirty_days_is_not_capped_and_closed_is_never_capped(self):
         self.assertFalse(core.effective_end(period(start=NOW - 30 * D, end=None), NOW)[1])
@@ -917,7 +920,7 @@ class MySqlIntegrationTests(unittest.TestCase):
         self.assertEqual(rows[0]["estimated_lost_revenue"], Decimal("950.00"))
         self.assertEqual(rows[0]["calculated_at"], NOW)
         self.assertIn("CAPPED", rows[1]["quality_flags"])
-        self.assertEqual(rows[1]["estimated_lost_revenue"], Decimal("3000.00"))
+        self.assertEqual(rows[1]["estimated_lost_revenue"], Decimal("700.00"))
         self.assertEqual(rows[2]["calculation_status"], "INVALID_HISTORY")
         self.assertEqual({row["currency"] for row in rows}, {"USD"})
 

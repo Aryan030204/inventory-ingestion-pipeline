@@ -6,8 +6,9 @@ selling during the stockout at the rate it sold immediately before it:
     rate      = baseline_revenue / baseline_duration_hours
     estimate  = rate * effective_oos_duration_hours        (units use the same formula)
 
-Baseline: the min(effective OOS duration, 7 days) ending at the OOS start, clipped so it
-never includes an earlier OOS period of the same variant. A baseline under 24 hours, or one
+Baseline: ends at the OOS start. For an effective OOS duration of up to 7 days it is as long
+as the OOS; for anything longer it is 30 days. It is clipped so it never includes an earlier
+OOS period of the same variant. A baseline under 24 hours, or one
 without sales, gives no number (INSUFFICIENT_DATA). Because of the first rule, every stockout
 shorter than 24 hours has no estimate.
 
@@ -57,7 +58,11 @@ from zoneinfo import ZoneInfo
 logger = logging.getLogger(__name__)
 
 CALC_VERSION = "v1"
-MAX_BASELINE = timedelta(days=7)
+# Stockouts up to MATCHED_BASELINE_LIMIT use a baseline of the same length; longer ones use a
+# fixed LONG_BASELINE. MAX_BASELINE is the furthest any baseline reaches back.
+MATCHED_BASELINE_LIMIT = timedelta(days=7)
+LONG_BASELINE = timedelta(days=30)
+MAX_BASELINE = max(MATCHED_BASELINE_LIMIT, LONG_BASELINE)
 MIN_BASELINE = timedelta(hours=24)
 SHORT_OOS_THRESHOLD = timedelta(hours=24)
 OPEN_CAP = timedelta(days=30)
@@ -325,15 +330,22 @@ def validate_period(
     return None
 
 
+def baseline_length(duration: timedelta) -> timedelta:
+    """Same as the OOS up to 7 days; 30 days for anything longer."""
+    if duration <= timedelta(0):
+        return timedelta(0)
+    return duration if duration <= MATCHED_BASELINE_LIMIT else LONG_BASELINE
+
+
 def baseline_window(
     oos_start: datetime, duration: timedelta, siblings: Sequence[OosPeriod]
 ) -> Tuple[datetime, datetime, bool]:
     """Returns (baseline_start, baseline_end, shortened by an earlier OOS period).
 
-    The window is min(duration, 7 days) ending at oos_start, moved forward past the end of
-    any earlier OOS period that reaches into it.
+    The window ends at oos_start and is as long as the OOS up to 7 days, or 30 days for a
+    longer OOS. It is moved forward past the end of any earlier OOS period that reaches into it.
     """
-    start = oos_start - max(min(duration, MAX_BASELINE), timedelta(0))
+    start = oos_start - baseline_length(duration)
     shortened = False
     for other in siblings:
         if other.started_at is None or other.started_at >= oos_start:
