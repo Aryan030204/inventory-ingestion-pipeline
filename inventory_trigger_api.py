@@ -294,8 +294,12 @@ def _pick_config_value(config: Dict[str, Any], *keys: str) -> str:
     return ""
 
 
+# Shopify's display label puts the offset first: "(GMT+05:30) Asia/Kolkata".
+_TIMEZONE_LABEL_PREFIX = re.compile(r"^\(\s*(?:GMT|UTC)[^)]*\)\s*", re.IGNORECASE)
+
+
 def _normalize_store_timezone(raw_value: Any, brand_label: str) -> str:
-    candidate = str(raw_value or "").strip()
+    candidate = _TIMEZONE_LABEL_PREFIX.sub("", str(raw_value or "").strip())
     if candidate:
         try:
             ZoneInfo(candidate)
